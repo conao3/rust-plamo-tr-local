@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 use whatlang::Lang;
 
+use crate::engine::InputError;
+
 pub struct Language {
     pub code: &'static str,
     pub name: &'static str,
@@ -117,19 +119,19 @@ pub fn resolve(
         None if is_pivot(target) => None,
         None => match detected {
             Some(detected) => Some(detected),
-            None => bail!(
+            None => bail!(InputError(format!(
                 "could not detect the source language; pass --source-language-code to translate into {target}"
-            ),
+            ))),
         },
     };
     if let Some(source) = source {
         if source == target {
-            bail!("source and target are both {source}");
+            bail!(InputError(format!("source and target are both {source}")));
         }
         if !is_pivot(source) && !is_pivot(target) {
-            bail!(
+            bail!(InputError(format!(
                 "{source} -> {target} is not supported: either side must be Japanese (ja) or English (en)"
-            );
+            )));
         }
     }
     Ok(Direction { source, target })
@@ -195,6 +197,20 @@ mod tests {
     #[test]
     fn rejects_same_language() {
         assert!(resolve(Some("en"), Some("en"), "").is_err());
+    }
+
+    #[test]
+    fn resolve_errors_are_input_errors() {
+        for error in [
+            resolve(Some("ko"), Some("fr"), "").unwrap_err(),
+            resolve(None, Some("ko"), "123").unwrap_err(),
+            resolve(Some("en"), Some("en"), "").unwrap_err(),
+        ] {
+            assert!(
+                error.downcast_ref::<crate::engine::InputError>().is_some(),
+                "expected InputError, got: {error:#}"
+            );
+        }
     }
 
     #[test]

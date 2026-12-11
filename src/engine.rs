@@ -76,6 +76,9 @@ pub fn prompt(text: &str, options: &Options) -> String {
 }
 
 fn check_input(text: &str, options: &Options) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(InputError("the text to translate is empty".into()).into());
+    }
     let fields = [Some(text), options.context].into_iter().flatten().chain(
         options
             .glossary
@@ -338,6 +341,24 @@ mod tests {
         assert!(check_input("a <|plamo:tag|> b", &options(&to_ja, None)).is_err());
         assert!(check_input("Hello", &options(&to_en, Some("plain"))).is_err());
         assert!(check_input("Hello", &options(&to_ja, Some("plain"))).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_text() {
+        let to_ja = direction(None, "ja");
+        let options = Options {
+            direction: &to_ja,
+            writing_style: None,
+            context: None,
+            glossary: &[],
+        };
+        for text in ["", "   \n\t "] {
+            let error = check_input(text, &options).unwrap_err();
+            assert!(
+                error.downcast_ref::<InputError>().is_some(),
+                "expected InputError, got: {error:#}"
+            );
+        }
     }
 
     #[test]
