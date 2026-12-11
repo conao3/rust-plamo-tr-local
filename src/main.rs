@@ -441,8 +441,7 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
         args.source_language_code.map(|code| code.0),
         args.target_language_code.map(|code| code.0),
         text,
-    )
-    .map_err(Failure::Target)?;
+    )?;
     if args.writing_style.is_some() && direction.target != "ja" {
         return Err(usage("--writing-style needs --target-language-code ja"));
     }
@@ -468,6 +467,49 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
         source_language_code: direction.source,
         target_language_code: direction.target,
     })
+}
+
+fn batch_line_output(
+    input: BatchInput,
+    source: Option<&'static str>,
+    target: Option<&'static str>,
+    writing_style: Option<&str>,
+    shared: &[Term],
+    mut translate: impl FnMut(&str, &Options) -> anyhow::Result<String>,
+) -> Result<Value, Failure> {
+    let text = input.text.trim();
+    if text.is_empty() {
+        return Ok(json!({"Id": input.id, "Error": "the text to translate is empty"}));
+    }
+    let mut glossary: Vec<Term> = shared
+        .iter()
+        .map(|term| Term {
+            source: term.source.clone(),
+            target: term.target.clone(),
+        })
+        .collect();
+    glossary.extend(input.glossary.into_iter().map(|term| Term {
+        source: term.source,
+        target: term.target,
+    }));
+    let result = resolve(source, target, text).and_then(|direction| {
+        translate(
+            text,
+            &Options {
+                direction: &direction,
+                writing_style: writing_style.filter(|_| direction.target == "ja"),
+                context: input.context.as_deref(),
+                glossary: &glossary,
+            },
+        )
+    });
+    match result {
+        Ok(translated_text) => Ok(json!({"Id": input.id, "TranslatedText": translated_text})),
+        Err(error) if error.downcast_ref::<InputError>().is_some() => {
+            Ok(json!({"Id": input.id, "Error": format!("{error:#}")}))
+        }
+        Err(error) => Err(Failure::Other(error)),
+    }
 }
 
 fn batch_translate_text(args: BatchTranslateTextArgs, debug: bool) -> Result<(), Failure> {
@@ -498,41 +540,14 @@ fn batch_translate_text(args: BatchTranslateTextArgs, debug: bool) -> Result<(),
         }
         let input: BatchInput = serde_json::from_str(&line)
             .map_err(|error| usage(format!("line {}: {error}", number + 1)))?;
-        let mut glossary: Vec<Term> = shared
-            .iter()
-            .map(|term| Term {
-                source: term.source.clone(),
-                target: term.target.clone(),
-            })
-            .collect();
-        glossary.extend(input.glossary.into_iter().map(|term| Term {
-            source: term.source,
-            target: term.target,
-        }));
-        let text = input.text.trim();
-        let result = resolve(
+        let output = batch_line_output(
+            input,
             args.source_language_code.map(|code| code.0),
             args.target_language_code.map(|code| code.0),
-            text,
-        )
-        .and_then(|direction| {
-            translator.translate(
-                text,
-                &Options {
-                    direction: &direction,
-                    writing_style: writing_style.filter(|_| direction.target == "ja"),
-                    context: input.context.as_deref(),
-                    glossary: &glossary,
-                },
-            )
-        });
-        let output = match result {
-            Ok(translated_text) => json!({"Id": input.id, "TranslatedText": translated_text}),
-            Err(error) if error.downcast_ref::<InputError>().is_some() => {
-                json!({"Id": input.id, "Error": format!("{error:#}")})
-            }
-            Err(error) => return Err(Failure::Other(error)),
-        };
+            writing_style,
+            &shared,
+            |text, options| translator.translate(text, options),
+        )?;
         writeln!(stdout, "{output}")
             .and_then(|()| stdout.flush())
             .context("failed to write standard output")?;
@@ -740,5 +755,61 @@ mod tests {
         assert_eq!(glossary.len(), 2);
         assert_eq!(glossary[0].target, "担当者");
         assert!(parse_term("Source=owner").is_err());
+    }
+
+    #[test]
+    fn batch_line_reports_resolve_errors_as_error_line() {
+        let input: BatchInput = serde_json::from_str(r#"{"Id": 1, "Text": "123"}"#).unwrap();
+        let output = batch_line_output(input, None, Some("ko"), None, &[], |_, _| {
+            panic!("translate should not be called")
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(output["Id"], json!(1));
+        assert!(
+            output["Error"]
+                .as_str()
+                .is_some_and(|message| message.contains("could not detect the source language"))
+        );
+
+        let input: BatchInput = serde_json::from_str(r#"{"Id": 2, "Text": "Hello"}"#).unwrap();
+        let output = batch_line_output(input, Some("en"), Some("en"), None, &[], |_, _| {
+            panic!("translate should not be called")
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(
+            output,
+            json!({"Id": 2, "Error": "source and target are both en"})
+        );
+    }
+
+    #[test]
+    fn batch_line_reports_empty_text_as_error_line() {
+        for (id, text, target) in [(1, "   ", Some("ja")), (2, "", Some("ko"))] {
+            let input = BatchInput {
+                id: json!(id),
+                text: text.to_owned(),
+                context: None,
+                glossary: Vec::new(),
+            };
+            let output = batch_line_output(input, None, target, None, &[], |_, _| {
+                panic!("translate should not be called")
+            })
+            .ok()
+            .unwrap();
+            assert_eq!(
+                output,
+                json!({"Id": id, "Error": "the text to translate is empty"})
+            );
+        }
+
+        let input: BatchInput = serde_json::from_str(r#"{"Id": 3, "Text": "Hello"}"#).unwrap();
+        let output = batch_line_output(input, Some("en"), Some("ja"), None, &[], |text, _| {
+            Ok(format!("tr:{text}"))
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(output, json!({"Id": 3, "TranslatedText": "tr:Hello"}));
     }
 }
