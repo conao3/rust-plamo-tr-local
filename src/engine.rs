@@ -75,7 +75,8 @@ pub fn prompt(text: &str, options: &Options) -> String {
     prompt
 }
 
-fn check_input(text: &str, options: &Options) -> Result<()> {
+/// Check prompt fields without loading a model. Token limits are checked during translation.
+pub fn validate_input(text: &str, options: &Options) -> Result<()> {
     if text.trim().is_empty() {
         return Err(InputError("the text to translate is empty".into()).into());
     }
@@ -90,81 +91,101 @@ fn check_input(text: &str, options: &Options) -> Result<()> {
             return Err(InputError(format!("the input must not contain `{RESERVED}`")).into());
         }
     }
-    if options.writing_style.is_some() && options.direction.target != "ja" {
-        return Err(InputError("--writing-style needs the target language ja".into()).into());
+    if options
+        .glossary
+        .iter()
+        .any(|term| term.source.trim().is_empty() || term.target.trim().is_empty())
+    {
+        return Err(InputError("glossary sources and targets must not be empty".into()).into());
+    }
+    if let Some(style) = options.writing_style {
+        if options.direction.target != "ja" {
+            return Err(InputError("--writing-style needs the target language ja".into()).into());
+        }
+        if !matches!(style, "plain" | "polite") {
+            return Err(InputError("writing style must be plain or polite".into()).into());
+        }
     }
     Ok(())
 }
 
-/// Group `units` joined by `separator` into pieces whose token counts stay
-/// under `limit`. A unit over the limit is returned alone.
+/// Split after blank lines, including lines with spaces and CRLF.
+fn paragraphs(text: &str) -> impl Iterator<Item = &str> {
+    let mut end = 0;
+    let mut start = 0;
+    text.split_inclusive('\n').filter_map(move |line| {
+        end += line.len();
+        if line.trim().is_empty() || end == text.len() {
+            let paragraph = &text[start..end];
+            start = end;
+            Some(paragraph)
+        } else {
+            None
+        }
+    })
+}
+
+/// Group adjacent slices under the limit without dropping their separators.
 fn group<'a>(
+    text: &'a str,
     units: impl Iterator<Item = &'a str>,
-    separator: &str,
     limit: usize,
     count: &impl Fn(&str) -> usize,
-) -> Vec<String> {
+) -> Vec<&'a str> {
     let mut pieces = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
+    let mut end = 0;
     for unit in units {
-        let candidate = if current.is_empty() {
-            unit.to_owned()
-        } else {
-            format!("{current}{separator}{unit}")
-        };
-        if count(&candidate) <= limit {
-            current = candidate;
-        } else {
-            if !current.is_empty() {
-                pieces.push(current);
-            }
-            current = unit.to_owned();
+        let next = end + unit.len();
+        if start != end && count(text[start..next].trim()) > limit {
+            pieces.push(&text[start..end]);
+            start = end;
         }
+        end = next;
     }
-    if !current.is_empty() {
-        pieces.push(current);
+    if start != end {
+        pieces.push(&text[start..end]);
     }
     pieces
 }
 
-/// Split `text` into pieces of whole paragraphs, or whole lines when a
-/// paragraph is too long, whose token counts stay under `limit`. Each piece
-/// comes with the separator that joins it to the previous piece.
-fn split(
-    text: &str,
-    limit: usize,
-    count: impl Fn(&str) -> usize,
-) -> Result<Vec<(&'static str, String)>> {
+/// Prefer whole paragraphs; fall back to whole lines for oversized paragraphs.
+fn split(text: &str, limit: usize, count: impl Fn(&str) -> usize) -> Result<Vec<&str>> {
     let mut pieces = Vec::new();
-    for paragraph in group(text.split("\n\n"), "\n\n", limit, &count) {
-        if count(&paragraph) <= limit {
-            pieces.push(("\n\n", paragraph));
+    for paragraph in group(text, paragraphs(text), limit, &count) {
+        if count(paragraph.trim()) <= limit {
+            pieces.push(paragraph);
             continue;
         }
-        for (index, lines) in group(paragraph.split('\n'), "\n", limit, &count)
-            .into_iter()
-            .enumerate()
-        {
-            if count(&lines) > limit {
+        for lines in group(paragraph, paragraph.split_inclusive('\n'), limit, &count) {
+            if count(lines.trim()) > limit {
                 bail!(InputError(format!(
-                    "a line of the text is longer than {limit} tokens"
+                    "a line is longer than the {limit}-token chunk limit"
                 )));
             }
-            pieces.push((if index == 0 { "\n\n" } else { "\n" }, lines));
+            pieces.push(lines);
         }
     }
     Ok(pieces)
 }
 
-fn join(pieces: Vec<(&'static str, String)>) -> String {
-    let mut joined = String::new();
-    for (index, (separator, piece)) in pieces.into_iter().enumerate() {
-        if index > 0 {
-            joined.push_str(separator);
+fn translate_pieces(
+    pieces: Vec<&str>,
+    mut translate: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    let mut output = String::new();
+    for piece in pieces {
+        let body = piece.trim();
+        if body.is_empty() {
+            output.push_str(piece);
+            continue;
         }
-        joined.push_str(&piece);
+        let leading = piece.len() - piece.trim_start().len();
+        output.push_str(&piece[..leading]);
+        output.push_str(&translate(body)?);
+        output.push_str(&piece[leading + body.len()..]);
     }
-    joined
+    Ok(output)
 }
 
 pub struct Translator {
@@ -191,13 +212,21 @@ impl Translator {
         if logs {
             eprintln!("model: loaded in {} ms", started.elapsed().as_millis());
         }
-        let stop = STOP_TOKENS
-            .iter()
-            .flat_map(|token| model.vocab().tokenize(token.as_bytes(), false, true))
-            .collect();
+        let mut stop = Vec::new();
+        for marker in STOP_TOKENS {
+            let tokens = model.vocab().tokenize(marker.as_bytes(), false, true);
+            let [token] = tokens.as_slice() else {
+                bail!(
+                    "{} does not have the PLaMo 3 Translate tokenizer (missing {marker})",
+                    path.display()
+                );
+            };
+            stop.push(*token);
+        }
         let threads = std::env::var("PLAMO_TR_LOCAL_THREADS")
             .ok()
-            .and_then(|value| value.parse().ok())
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|&threads| threads > 0)
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map_or(4, |n| (n.get() * 3 / 4).max(1))
@@ -219,13 +248,17 @@ impl Translator {
 
     /// Translate `text`. A long text is translated a few paragraphs at a time.
     pub fn translate(&self, text: &str, options: &Options) -> Result<String> {
-        check_input(text, options)?;
-        let pieces = split(text, CHUNK_TOKENS, |piece| self.tokenize(piece).len())?;
-        let mut translated = Vec::with_capacity(pieces.len());
-        for (separator, piece) in pieces {
-            translated.push((separator, self.generate(&prompt(&piece, options))?));
+        validate_input(text, options)?;
+        let capacity = self.model.n_ctx_train() as usize;
+        let overhead = self.tokenize(&prompt("", options)).len();
+        let limit = CHUNK_TOKENS.min(capacity.saturating_sub(overhead + 16));
+        if limit == 0 {
+            bail!(InputError(format!(
+                "the prompt leaves no room for text in the model's {capacity}-token context; shorten the context or glossary"
+            )));
         }
-        Ok(join(translated))
+        let pieces = split(text, limit, |piece| self.tokenize(piece).len())?;
+        translate_pieces(pieces, |piece| self.generate(&prompt(piece, options)))
     }
 
     fn generate(&self, prompt: &str) -> Result<String> {
@@ -259,17 +292,22 @@ impl Translator {
         let mut output = Vec::new();
         let mut generated = 0;
         let mut first = None;
-        for position in (tokens.len() as i32..).take(max_output) {
+        for offset in 0..=max_output {
             let token = sampler.sample(&context, batch.n_tokens() - 1);
             sampler.accept(token);
             first.get_or_insert_with(|| started.elapsed());
             if vocab.is_eog(token) || self.stop.contains(&token) {
                 break;
             }
+            if offset == max_output {
+                bail!(InputError(format!(
+                    "translation did not finish within {max_output} output tokens"
+                )));
+            }
             generated += 1;
             output.extend(vocab.token_to_piece(token, false, None));
             batch.clear();
-            batch.add(token, position, &[0], true)?;
+            batch.add(token, (tokens.len() + offset) as i32, &[0], true)?;
             context.decode(&mut batch).context("failed to generate")?;
         }
         if self.logs {
@@ -338,9 +376,9 @@ mod tests {
             context: None,
             glossary: &[],
         };
-        assert!(check_input("a <|plamo:tag|> b", &options(&to_ja, None)).is_err());
-        assert!(check_input("Hello", &options(&to_en, Some("plain"))).is_err());
-        assert!(check_input("Hello", &options(&to_ja, Some("plain"))).is_ok());
+        assert!(validate_input("a <|plamo:tag|> b", &options(&to_ja, None)).is_err());
+        assert!(validate_input("Hello", &options(&to_en, Some("plain"))).is_err());
+        assert!(validate_input("Hello", &options(&to_ja, Some("plain"))).is_ok());
     }
 
     #[test]
@@ -353,7 +391,7 @@ mod tests {
             glossary: &[],
         };
         for text in ["", "   \n\t "] {
-            let error = check_input(text, &options).unwrap_err();
+            let error = validate_input(text, &options).unwrap_err();
             assert!(
                 error.downcast_ref::<InputError>().is_some(),
                 "expected InputError, got: {error:#}"
@@ -364,22 +402,28 @@ mod tests {
     #[test]
     fn splits_at_paragraphs_then_lines() {
         let count = |text: &str| text.len();
-        let pieces = |text, limit| {
-            split(text, limit, count)
-                .unwrap()
-                .into_iter()
-                .map(|(_, piece)| piece)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(pieces("aa\n\nbb", 10), vec!["aa\n\nbb"]);
-        assert_eq!(pieces("aaaa\n\nbbbb", 5), vec!["aaaa", "bbbb"]);
-        assert_eq!(pieces("aaa\nbbb\n\ncc", 5), vec!["aaa", "bbb", "cc"]);
+        let split_text = |text, limit| split(text, limit, count).unwrap();
+        assert_eq!(split_text("aa\n\nbb", 10), vec!["aa\n\nbb"]);
+        assert_eq!(split_text("aaaa\n\nbbbb", 5), vec!["aaaa\n\n", "bbbb"]);
+        assert_eq!(
+            split_text("aaa\nbbb\n\ncc", 5),
+            vec!["aaa\n", "bbb\n\n", "cc"]
+        );
         assert!(split("aaaaaa", 5, count).is_err());
     }
 
     #[test]
-    fn joins_pieces_with_their_separators() {
-        let text = "aaa\nbbb\n\ncc";
-        assert_eq!(join(split(text, 5, |text: &str| text.len()).unwrap()), text);
+    fn chunks_keep_whitespace_without_sending_it_to_the_model() {
+        let text = " \r\n\tαβ\r\n \t\r\n\r\n  γδ\r\n  ";
+        let pieces = split(text, 5, str::len).unwrap();
+        assert_eq!(pieces.concat(), text);
+        let mut bodies = Vec::new();
+        let translated = translate_pieces(pieces, |piece| {
+            bodies.push(piece.to_owned());
+            Ok("text".into())
+        })
+        .unwrap();
+        assert_eq!(bodies, ["αβ", "γδ"]);
+        assert_eq!(translated, " \r\n\ttext\r\n \t\r\n\r\n  text\r\n  ");
     }
 }

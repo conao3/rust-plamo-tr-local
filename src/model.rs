@@ -1,6 +1,8 @@
-use std::fs::File;
-use std::io::{BufWriter, IsTerminal, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -48,6 +50,9 @@ impl ModelSize {
 
 pub fn cache_dir() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("PLAMO_TR_LOCAL_CACHE_DIR") {
+        if path.is_empty() {
+            bail!("PLAMO_TR_LOCAL_CACHE_DIR must not be empty");
+        }
         return Ok(path.into());
     }
     let dir = dirs::cache_dir().context("could not determine the user cache directory")?;
@@ -58,13 +63,92 @@ pub fn cached_path(size: ModelSize) -> Result<PathBuf> {
     Ok(cache_dir()?.join(size.file_name()))
 }
 
+/// Check that a path points to a readable, regular file with a GGUF header.
+pub fn validate_gguf(path: &Path) -> Result<()> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("cannot access model file {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("model path {} is not a regular file", path.display());
+    }
+    if metadata.len() < 24 {
+        bail!(
+            "model file {} is too short for a GGUF header",
+            path.display()
+        );
+    }
+    let mut magic = [0; 4];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .with_context(|| format!("failed to read model file {}", path.display()))?;
+    if &magic != b"GGUF" {
+        bail!("model file {} is not a GGUF file", path.display());
+    }
+    Ok(())
+}
+
+fn cache_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("cannot access cache entry {}", path.display()))
+        }
+    }
+}
+
+fn check_cached(path: &Path) -> Result<()> {
+    validate_gguf(path)
+        .context("invalid cached model; move it out of the cache before downloading again")
+}
+
+/// Return a cached model without downloading it.
+pub fn require_cached(size: ModelSize) -> Result<PathBuf> {
+    let path = cached_path(size)?;
+    if !cache_entry_exists(&path)? {
+        bail!(
+            "no cached model at {} (--offline); pass --model-file or download the model separately",
+            path.display()
+        );
+    }
+    check_cached(&path)?;
+    Ok(path)
+}
+
 /// The path of the model file, downloaded into the cache on first use.
 pub fn ensure(size: ModelSize) -> Result<PathBuf> {
     let path = cached_path(size)?;
-    if !path.exists() {
+    if cache_entry_exists(&path)? {
+        check_cached(&path)?;
+    } else {
         download(size, &path)?;
     }
     Ok(path)
+}
+
+struct PartialDownload(PathBuf);
+
+impl PartialDownload {
+    fn create(path: &Path) -> Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let partial = path.with_extension(format!("gguf.part-{}-{number}", std::process::id()));
+            match File::create_new(&partial) {
+                Ok(file) => return Ok((Self(partial), file)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to create {}", partial.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PartialDownload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 pub fn download(size: ModelSize, path: &Path) -> Result<()> {
@@ -76,6 +160,7 @@ pub fn download(size: ModelSize, path: &Path) -> Result<()> {
     let url = size.url();
     eprintln!("downloading {url}");
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
         .timeout(None)
         .build()
         .context("failed to build the HTTP client")?;
@@ -87,11 +172,8 @@ pub fn download(size: ModelSize, path: &Path) -> Result<()> {
         bail!("failed to download {url}: {}", response.status());
     }
     let total = response.content_length();
-    let partial = path.with_extension("gguf.part");
-    let mut file = BufWriter::new(
-        File::create(&partial)
-            .with_context(|| format!("failed to create {}", partial.display()))?,
-    );
+    let (partial, file) = PartialDownload::create(path)?;
+    let mut file = BufWriter::new(file);
     let progress = std::io::stderr().is_terminal();
     let mut buffer = vec![0; 1 << 20];
     let mut written: u64 = 0;
@@ -103,7 +185,7 @@ pub fn download(size: ModelSize, path: &Path) -> Result<()> {
             break;
         }
         file.write_all(&buffer[..read])
-            .with_context(|| format!("failed to write {}", partial.display()))?;
+            .with_context(|| format!("failed to write {}", partial.0.display()))?;
         written += read as u64;
         if progress {
             match total {
@@ -116,13 +198,15 @@ pub fn download(size: ModelSize, path: &Path) -> Result<()> {
         eprintln!();
     }
     file.flush()
-        .with_context(|| format!("failed to write {}", partial.display()))?;
+        .with_context(|| format!("failed to write {}", partial.0.display()))?;
     if let Some(total) = total
         && written != total
     {
         bail!("download of {url} ended after {written} of {total} bytes");
     }
-    std::fs::rename(&partial, path)
+    drop(file);
+    validate_gguf(&partial.0).context("the downloaded file is not a usable GGUF file")?;
+    fs::rename(&partial.0, path)
         .with_context(|| format!("failed to move the model to {}", path.display()))?;
     Ok(())
 }

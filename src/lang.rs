@@ -76,7 +76,7 @@ pub const LANGUAGES: &[Language] = &[
 pub fn parse_language(value: &str) -> Result<&'static str, String> {
     LANGUAGES
         .iter()
-        .find(|language| language.code.eq_ignore_ascii_case(value))
+        .find(|language| language.code.eq_ignore_ascii_case(value.trim()))
         .map(|language| language.code)
         .ok_or_else(|| {
             format!("unsupported language `{value}` (see `plamo-tr-local language list-languages`)")
@@ -106,9 +106,13 @@ pub fn resolve(
     target: Option<&'static str>,
     text: &str,
 ) -> Result<Direction> {
-    let detected = match source {
-        Some(_) => None,
-        None => detect(text),
+    let normalize = |code| parse_language(code).map_err(InputError);
+    let source = source.map(normalize).transpose()?;
+    let target = target.map(normalize).transpose()?;
+    let detected = if source.is_none() && !target.is_some_and(is_pivot) {
+        detect(text)
+    } else {
+        None
     };
     let target = target.unwrap_or(match source.or(detected) {
         Some("ja") => "en",
@@ -215,7 +219,11 @@ mod tests {
 
     #[test]
     fn parses_codes_case_insensitively() {
-        assert_eq!(parse_language("zh-hans"), Ok("zh-Hans"));
+        assert_eq!(parse_language(" ZH-hans "), Ok("zh-Hans"));
+        assert_eq!(
+            resolve(Some(" EN "), Some("ZH-hans"), "").unwrap(),
+            direction(Some("en"), "zh-Hans"),
+        );
         assert!(parse_language("xx").is_err());
     }
 }

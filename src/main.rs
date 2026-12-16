@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
-use plamo_tr_local::engine::{InputError, Options, Term, Translator};
+use plamo_tr_local::engine::{InputError, Options, Term, Translator, validate_input};
 use plamo_tr_local::lang::{LANGUAGES, parse_language, resolve};
 use plamo_tr_local::model::{self, ModelSize};
 
@@ -119,6 +119,10 @@ struct TranslateTextArgs {
     #[arg(long, num_args = 1.., value_parser = parse_term)]
     glossary: Option<Vec<GlossaryTerm>>,
 
+    /// Check inputs and report language codes without loading or downloading a model.
+    #[arg(long)]
+    dry_run: bool,
+
     #[command(flatten)]
     model: ModelArgs,
 }
@@ -140,21 +144,26 @@ struct ModelArgs {
     /// feature. Defaults to $PLAMO_TR_LOCAL_GPU_LAYERS.
     #[arg(long)]
     gpu_layers: Option<u32>,
+
+    /// Use a local GGUF only; do not download a missing model.
+    #[arg(long)]
+    offline: bool,
 }
 
 impl ModelArgs {
-    fn load(self, debug: bool) -> anyhow::Result<Translator> {
-        let path = model_file(self.model_file, self.model_size)?;
-        let gpu_layers = match self.gpu_layers {
-            Some(layers) => Some(layers),
-            None => match std::env::var("PLAMO_TR_LOCAL_GPU_LAYERS") {
-                Ok(value) => Some(value.parse().with_context(|| {
-                    format!("PLAMO_TR_LOCAL_GPU_LAYERS is not a number: {value}")
-                })?),
-                Err(_) => None,
-            },
+    fn load(&self, debug: bool) -> Result<Translator, Failure> {
+        let gpu_layers = match (self.gpu_layers, std::env::var("PLAMO_TR_LOCAL_GPU_LAYERS")) {
+            (Some(layers), _) => Some(layers),
+            (None, Ok(value)) => {
+                Some(value.parse().map_err(|_| {
+                    usage("PLAMO_TR_LOCAL_GPU_LAYERS must be a non-negative integer")
+                })?)
+            }
+            (None, Err(std::env::VarError::NotPresent)) => None,
+            (None, Err(_)) => return Err(usage("PLAMO_TR_LOCAL_GPU_LAYERS is not valid UTF-8")),
         };
-        Translator::load(&path, gpu_layers, debug)
+        let path = model_file(self.model_file.clone(), self.model_size, self.offline)?;
+        Ok(Translator::load(&path, gpu_layers, debug)?)
     }
 }
 
@@ -176,6 +185,10 @@ struct BatchTranslateTextArgs {
     /// Source=<term>,Target=<translation> separated by spaces.
     #[arg(long, num_args = 1.., value_parser = parse_term)]
     glossary: Option<Vec<GlossaryTerm>>,
+
+    /// Check inputs and report language codes without loading or downloading a model.
+    #[arg(long)]
+    dry_run: bool,
 
     #[command(flatten)]
     model: ModelArgs,
@@ -246,13 +259,13 @@ fn parse_term(value: &str) -> Result<GlossaryTerm, String> {
     let mut target = None;
     for pair in value.split(',') {
         match pair.split_once('=') {
-            Some(("Source", term)) => source = Some(term.to_owned()),
-            Some(("Target", term)) => target = Some(term.to_owned()),
+            Some(("Source", term)) if source.is_none() => source = Some(term.to_owned()),
+            Some(("Target", term)) if target.is_none() => target = Some(term.to_owned()),
             _ => return Err(expected()),
         }
     }
     match (source, target) {
-        (Some(source), Some(target)) if !source.is_empty() && !target.is_empty() => {
+        (Some(source), Some(target)) if !source.trim().is_empty() && !target.trim().is_empty() => {
             Ok(GlossaryTerm { source, target })
         }
         _ => Err(expected()),
@@ -299,6 +312,13 @@ fn parse_value(value: &str) -> Result<String, String> {
 #[serde(rename_all = "PascalCase")]
 struct TranslateTextOutput {
     translated_text: String,
+    source_language_code: Option<&'static str>,
+    target_language_code: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct LanguageDirectionOutput {
     source_language_code: Option<&'static str>,
     target_language_code: &'static str,
 }
@@ -400,9 +420,17 @@ fn rewrite_help(mut args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
-fn model_file(file: Option<PathBuf>, size: Option<ModelSizeArg>) -> anyhow::Result<PathBuf> {
+fn model_file(
+    file: Option<PathBuf>,
+    size: Option<ModelSizeArg>,
+    offline: bool,
+) -> anyhow::Result<PathBuf> {
     match file.or_else(|| std::env::var_os("PLAMO_TR_LOCAL_MODEL_FILE").map(PathBuf::from)) {
-        Some(path) => Ok(path),
+        Some(path) => {
+            model::validate_gguf(&path)?;
+            Ok(path)
+        }
+        None if offline => model::require_cached(size.unwrap_or_default().into()),
         None => model::ensure(size.unwrap_or_default().into()),
     }
 }
@@ -433,19 +461,17 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
             std::io::read_to_string(std::io::stdin()).context("failed to read standard input")?
         }
     };
-    let text = text.trim();
-    if text.is_empty() {
+    if text.trim().is_empty() {
         return Err(usage("the text to translate is empty"));
     }
     let direction = resolve(
         args.source_language_code.map(|code| code.0),
         args.target_language_code.map(|code| code.0),
-        text,
+        &text,
     )?;
     if args.writing_style.is_some() && direction.target != "ja" {
         return Err(usage("--writing-style needs --target-language-code ja"));
     }
-    let translator = args.model.load(debug)?;
     let glossary: Vec<Term> = args
         .glossary
         .unwrap_or_default()
@@ -461,7 +487,14 @@ fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure
         context: args.context.as_deref(),
         glossary: &glossary,
     };
-    let translated_text = translator.translate(text, &options)?;
+    validate_input(&text, &options)?;
+    if args.dry_run {
+        return to_value(LanguageDirectionOutput {
+            source_language_code: direction.source,
+            target_language_code: direction.target,
+        });
+    }
+    let translated_text = args.model.load(debug)?.translate(&text, &options)?;
     to_value(TranslateTextOutput {
         translated_text,
         source_language_code: direction.source,
@@ -475,10 +508,11 @@ fn batch_line_output(
     target: Option<&'static str>,
     writing_style: Option<&str>,
     shared: &[Term],
-    mut translate: impl FnMut(&str, &Options) -> anyhow::Result<String>,
+    dry_run: bool,
+    mut translate: impl FnMut(&str, &Options) -> Result<String, Failure>,
 ) -> Result<Value, Failure> {
-    let text = input.text.trim();
-    if text.is_empty() {
+    let text = &input.text;
+    if text.trim().is_empty() {
         return Ok(json!({"Id": input.id, "Error": "the text to translate is empty"}));
     }
     let mut glossary: Vec<Term> = shared
@@ -492,23 +526,30 @@ fn batch_line_output(
         source: term.source,
         target: term.target,
     }));
-    let result = resolve(source, target, text).and_then(|direction| {
-        translate(
-            text,
-            &Options {
-                direction: &direction,
-                writing_style: writing_style.filter(|_| direction.target == "ja"),
-                context: input.context.as_deref(),
-                glossary: &glossary,
-            },
-        )
-    });
-    match result {
-        Ok(translated_text) => Ok(json!({"Id": input.id, "TranslatedText": translated_text})),
-        Err(error) if error.downcast_ref::<InputError>().is_some() => {
-            Ok(json!({"Id": input.id, "Error": format!("{error:#}")}))
+    let result = (|| {
+        let direction = resolve(source, target, text)?;
+        let options = Options {
+            direction: &direction,
+            writing_style: writing_style.filter(|_| direction.target == "ja"),
+            context: input.context.as_deref(),
+            glossary: &glossary,
+        };
+        validate_input(text, &options)?;
+        if dry_run {
+            Ok(json!({
+                "Id": input.id,
+                "SourceLanguageCode": direction.source,
+                "TargetLanguageCode": direction.target,
+            }))
+        } else {
+            let translated_text = translate(text, &options)?;
+            Ok(json!({"Id": input.id, "TranslatedText": translated_text}))
         }
-        Err(error) => Err(Failure::Other(error)),
+    })();
+    match result {
+        Ok(output) => Ok(output),
+        Err(Failure::Target(error)) => Ok(json!({"Id": input.id, "Error": format!("{error:#}")})),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -522,7 +563,7 @@ fn batch_translate_text(args: BatchTranslateTextArgs, debug: bool) -> Result<(),
     if writing_style.is_some() && args.target_language_code.is_some_and(|code| code.0 != "ja") {
         return Err(usage("--writing-style needs --target-language-code ja"));
     }
-    let translator = args.model.load(debug)?;
+    let mut translator = None;
     let shared: Vec<Term> = args
         .glossary
         .unwrap_or_default()
@@ -534,7 +575,20 @@ fn batch_translate_text(args: BatchTranslateTextArgs, debug: bool) -> Result<(),
         .collect();
     let mut stdout = std::io::stdout().lock();
     for (number, line) in std::io::stdin().lock().lines().enumerate() {
-        let line = line.context("failed to read standard input")?;
+        let line = match line {
+            Ok(line) => line,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(usage(format!(
+                    "line {}: standard input is not valid UTF-8",
+                    number + 1
+                )));
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context("failed to read standard input")
+                    .into());
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -546,7 +600,14 @@ fn batch_translate_text(args: BatchTranslateTextArgs, debug: bool) -> Result<(),
             args.target_language_code.map(|code| code.0),
             writing_style,
             &shared,
-            |text, options| translator.translate(text, options),
+            args.dry_run,
+            |text, options| {
+                let translator = match &translator {
+                    Some(translator) => translator,
+                    None => translator.insert(args.model.load(debug)?),
+                };
+                Ok(translator.translate(text, options)?)
+            },
         )?;
         writeln!(stdout, "{output}")
             .and_then(|()| stdout.flush())
@@ -574,7 +635,7 @@ fn list_models() -> anyhow::Result<ListModelsOutput> {
         models.push(ModelOutput {
             model_size: size.as_str(),
             url: size.url(),
-            downloaded: path.exists(),
+            downloaded: model::validate_gguf(&path).is_ok(),
             path,
         });
     }
@@ -624,10 +685,14 @@ fn main() -> ExitCode {
     };
     let format = cli.output;
     let debug = cli.debug;
-    let result = run(cli.command, debug).map(|value| {
+    let result = run(cli.command, debug).and_then(|value| {
         if let Some(value) = value {
-            println!("{}", output::render(&value, format));
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{}", output::render(&value, format))
+                .and_then(|()| stdout.flush())
+                .context("failed to write standard output")?;
         }
+        Ok(())
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -755,12 +820,14 @@ mod tests {
         assert_eq!(glossary.len(), 2);
         assert_eq!(glossary[0].target, "担当者");
         assert!(parse_term("Source=owner").is_err());
+        assert!(parse_term("Source=one,Target=two,Source=three").is_err());
+        assert!(parse_term("Source= ,Target=word").is_err());
     }
 
     #[test]
     fn batch_line_reports_resolve_errors_as_error_line() {
         let input: BatchInput = serde_json::from_str(r#"{"Id": 1, "Text": "123"}"#).unwrap();
-        let output = batch_line_output(input, None, Some("ko"), None, &[], |_, _| {
+        let output = batch_line_output(input, None, Some("ko"), None, &[], false, |_, _| {
             panic!("translate should not be called")
         })
         .ok()
@@ -773,7 +840,7 @@ mod tests {
         );
 
         let input: BatchInput = serde_json::from_str(r#"{"Id": 2, "Text": "Hello"}"#).unwrap();
-        let output = batch_line_output(input, Some("en"), Some("en"), None, &[], |_, _| {
+        let output = batch_line_output(input, Some("en"), Some("en"), None, &[], false, |_, _| {
             panic!("translate should not be called")
         })
         .ok()
@@ -793,7 +860,7 @@ mod tests {
                 context: None,
                 glossary: Vec::new(),
             };
-            let output = batch_line_output(input, None, target, None, &[], |_, _| {
+            let output = batch_line_output(input, None, target, None, &[], false, |_, _| {
                 panic!("translate should not be called")
             })
             .ok()
@@ -805,9 +872,15 @@ mod tests {
         }
 
         let input: BatchInput = serde_json::from_str(r#"{"Id": 3, "Text": "Hello"}"#).unwrap();
-        let output = batch_line_output(input, Some("en"), Some("ja"), None, &[], |text, _| {
-            Ok(format!("tr:{text}"))
-        })
+        let output = batch_line_output(
+            input,
+            Some("en"),
+            Some("ja"),
+            None,
+            &[],
+            false,
+            |text, _| Ok(format!("tr:{text}")),
+        )
         .ok()
         .unwrap();
         assert_eq!(output, json!({"Id": 3, "TranslatedText": "tr:Hello"}));
