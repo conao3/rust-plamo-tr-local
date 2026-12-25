@@ -49,6 +49,9 @@
               ++ extraNativeBuildInputs;
               dontUseCmakeConfigure = true;
               buildInputs = [ pkgs.aws-lc ] ++ extraBuildInputs;
+              # The download tests build an HTTPS client and serve HTTP on 127.0.0.1.
+              nativeCheckInputs = [ pkgs.cacert ];
+              __darwinAllowLocalNetworking = true;
               meta = {
                 description = "Translate text from the command line with PLaMo 3 Translate running on your machine";
                 homepage = "https://github.com/conao3/rust-plamo-tr-local";

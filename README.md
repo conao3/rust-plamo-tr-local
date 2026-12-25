@@ -166,6 +166,8 @@ Output is always JSON Lines, regardless of `--output`. Blank lines are skipped. 
 
 `model download-model --model-size <SIZE>` downloads a model into the cache before your first translation. `model list-models` shows where each model lives and marks it downloaded if the cache entry is a readable file with a GGUF header. This does not verify that the full model is intact or compatible. If a cached file is invalid, move it out of the cache before retrying the download.
 
+A download, including the one a first translation starts, fails with exit code 255 when the server sends nothing for 60 seconds. The limit applies to each wait, so a slow but steady download is not cut off. An error leaves no model in the cache; run the command again to restart the download from the beginning.
+
 ### Input from files
 
 A value of `--text` or `--context` that starts with `file://` names a file to read, for example `--text file://article.txt`.
