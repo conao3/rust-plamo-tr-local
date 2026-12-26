@@ -165,6 +165,42 @@ fn batch_dry_run_preserves_ids_and_continues_past_input_errors() {
 }
 
 #[test]
+fn debug_prints_the_parameters_once_without_the_input() {
+    let fixtures = Fixtures::new();
+    for (command, input) in [
+        ("translate-text", "secret text"),
+        (
+            "batch-translate-text",
+            "{\"Id\":\"secret id\",\"Text\":\"secret text\",\"Context\":\"secret context\"}\n{\"Text\":\"secret text\"}\n",
+        ),
+    ] {
+        let mut args = vec!["text", command, "--source-language-code", "en"];
+        args.extend(["--model-size", "8b", "--dry-run"]);
+        args.extend(["--glossary", "Source=secret term,Target=secret word"]);
+        let quiet = fixtures.run(&args, input.as_bytes());
+        status(&quiet, 0);
+        assert!(quiet.stderr.is_empty());
+        args.push("--debug");
+        let output = fixtures.run(&args, input.as_bytes());
+        status(&output, 0);
+        assert_eq!(output.stdout, quiet.stdout);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let parameters = stderr.strip_prefix("parameters: ").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(parameters).unwrap(),
+            json!({
+                "SourceLanguageCode": "en",
+                "TargetLanguageCode": null,
+                "WritingStyle": null,
+                "ModelSize": "8b",
+                "ModelFile": null,
+                "GpuLayers": null,
+            })
+        );
+    }
+}
+
+#[test]
 fn batch_reports_a_malformed_line_without_loading_a_model_for_invalid_input() {
     let fixtures = Fixtures::new();
     let output = fixtures.run(

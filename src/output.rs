@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use clap::ValueEnum;
 use serde_json::Value;
 
@@ -66,8 +68,123 @@ fn text(value: &Value, lines: &mut Vec<String>) {
     }
 }
 
+/// Characters that take two terminal columns (East Asian Width W and F), in order.
+const WIDE: &[(char, char)] = &[
+    ('\u{1100}', '\u{115f}'),
+    ('\u{231a}', '\u{231b}'),
+    ('\u{2329}', '\u{232a}'),
+    ('\u{23e9}', '\u{23ec}'),
+    ('\u{23f0}', '\u{23f0}'),
+    ('\u{23f3}', '\u{23f3}'),
+    ('\u{25fd}', '\u{25fe}'),
+    ('\u{2614}', '\u{2615}'),
+    ('\u{2630}', '\u{2637}'),
+    ('\u{2648}', '\u{2653}'),
+    ('\u{267f}', '\u{267f}'),
+    ('\u{268a}', '\u{268f}'),
+    ('\u{2693}', '\u{2693}'),
+    ('\u{26a1}', '\u{26a1}'),
+    ('\u{26aa}', '\u{26ab}'),
+    ('\u{26bd}', '\u{26be}'),
+    ('\u{26c4}', '\u{26c5}'),
+    ('\u{26ce}', '\u{26ce}'),
+    ('\u{26d4}', '\u{26d4}'),
+    ('\u{26ea}', '\u{26ea}'),
+    ('\u{26f2}', '\u{26f3}'),
+    ('\u{26f5}', '\u{26f5}'),
+    ('\u{26fa}', '\u{26fa}'),
+    ('\u{26fd}', '\u{26fd}'),
+    ('\u{2705}', '\u{2705}'),
+    ('\u{270a}', '\u{270b}'),
+    ('\u{2728}', '\u{2728}'),
+    ('\u{274c}', '\u{274c}'),
+    ('\u{274e}', '\u{274e}'),
+    ('\u{2753}', '\u{2755}'),
+    ('\u{2757}', '\u{2757}'),
+    ('\u{2795}', '\u{2797}'),
+    ('\u{27b0}', '\u{27b0}'),
+    ('\u{27bf}', '\u{27bf}'),
+    ('\u{2b1b}', '\u{2b1c}'),
+    ('\u{2b50}', '\u{2b50}'),
+    ('\u{2b55}', '\u{2b55}'),
+    ('\u{2e80}', '\u{303e}'),
+    ('\u{3041}', '\u{3247}'),
+    ('\u{3250}', '\u{a4c6}'),
+    ('\u{a960}', '\u{a97c}'),
+    ('\u{ac00}', '\u{d7a3}'),
+    ('\u{f900}', '\u{faff}'),
+    ('\u{fe10}', '\u{fe19}'),
+    ('\u{fe30}', '\u{fe6b}'),
+    ('\u{ff01}', '\u{ff60}'),
+    ('\u{ffe0}', '\u{ffe6}'),
+    ('\u{16fe0}', '\u{1b2fb}'),
+    ('\u{1d300}', '\u{1d376}'),
+    ('\u{1f004}', '\u{1f004}'),
+    ('\u{1f0cf}', '\u{1f0cf}'),
+    ('\u{1f18e}', '\u{1f18e}'),
+    ('\u{1f191}', '\u{1f19a}'),
+    ('\u{1f200}', '\u{1f320}'),
+    ('\u{1f32d}', '\u{1f335}'),
+    ('\u{1f337}', '\u{1f37c}'),
+    ('\u{1f37e}', '\u{1f393}'),
+    ('\u{1f3a0}', '\u{1f3ca}'),
+    ('\u{1f3cf}', '\u{1f3d3}'),
+    ('\u{1f3e0}', '\u{1f3f0}'),
+    ('\u{1f3f4}', '\u{1f3f4}'),
+    ('\u{1f3f8}', '\u{1f43e}'),
+    ('\u{1f440}', '\u{1f440}'),
+    ('\u{1f442}', '\u{1f4fc}'),
+    ('\u{1f4ff}', '\u{1f53d}'),
+    ('\u{1f54b}', '\u{1f54e}'),
+    ('\u{1f550}', '\u{1f567}'),
+    ('\u{1f57a}', '\u{1f57a}'),
+    ('\u{1f595}', '\u{1f596}'),
+    ('\u{1f5a4}', '\u{1f5a4}'),
+    ('\u{1f5fb}', '\u{1f64f}'),
+    ('\u{1f680}', '\u{1f6c5}'),
+    ('\u{1f6cc}', '\u{1f6cc}'),
+    ('\u{1f6d0}', '\u{1f6d2}'),
+    ('\u{1f6d5}', '\u{1f6df}'),
+    ('\u{1f6eb}', '\u{1f6ec}'),
+    ('\u{1f6f4}', '\u{1f6fc}'),
+    ('\u{1f7e0}', '\u{1f7f0}'),
+    ('\u{1f90c}', '\u{1f93a}'),
+    ('\u{1f93c}', '\u{1f945}'),
+    ('\u{1f947}', '\u{1f9ff}'),
+    ('\u{1fa70}', '\u{1faff}'),
+    ('\u{20000}', '\u{3fffd}'),
+];
+
+/// Terminal columns of a character: none for combining marks and invisible
+/// format characters, two for wide ones.
+fn char_width(ch: char) -> usize {
+    let wide = WIDE
+        .binary_search_by(|&(first, last)| {
+            if last < ch {
+                Ordering::Less
+            } else if first > ch {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok();
+    // Hangul vowels and finals join the preceding syllable. `escape_debug`
+    // escapes grapheme extenders and format characters, but also spaces, private
+    // use characters and halfwidth kana voicing marks, which do take a column.
+    let joins = matches!(ch, '\u{1160}'..='\u{11ff}' | '\u{d7b0}'..='\u{d7ff}')
+        || !ch.is_whitespace()
+            && !matches!(ch, '\u{e000}'..='\u{f8ff}' | '\u{ff9e}' | '\u{ff9f}' | '\u{f0000}'..)
+            && ch.escape_debug().nth(1) == Some('u');
+    match (joins, wide) {
+        (true, _) => 0,
+        (false, true) => 2,
+        (false, false) => 1,
+    }
+}
+
 fn width(cell: &str) -> usize {
-    cell.chars().count()
+    cell.chars().map(char_width).sum()
 }
 
 fn table_cell(value: &str) -> String {
@@ -231,8 +348,58 @@ mod tests {
             &json!({"A longer heading": [{"X": "x"}]}),
             OutputFormat::Table,
         );
-        let widths: Vec<_> = table.lines().map(str::len).collect();
-        assert!(widths.iter().all(|&width| width == widths[0]));
+        assert_eq!(
+            table,
+            [
+                "+----------------+",
+                "|A longer heading|",
+                "+----------------+",
+                "| X              |",
+                "+----------------+",
+                "| x              |",
+                "+----------------+",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn table_aligns_wide_and_combining_characters() {
+        let table = render(
+            &json!({"言語": [{"X": "A"}, {"X": "日本語"}, {"X": "e\u{301}"}]}),
+            OutputFormat::Table,
+        );
+        assert_eq!(
+            table,
+            [
+                "+--------+",
+                "|  言語  |",
+                "+--------+",
+                "| X      |",
+                "+--------+",
+                "| A      |",
+                "| 日本語 |",
+                "| e\u{301}      |",
+                "+--------+",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn character_widths_follow_the_terminal() {
+        for (text, columns) in [
+            ("\\\"'\u{a0}\u{e000}", 5),
+            ("\u{ff8a}\u{ff9e}", 2),
+            ("\u{3000}Ａ한", 6),
+            ("\u{1112}\u{1161}\u{11ab}", 2),
+            ("\u{e17}\u{e35}\u{e48}", 1),
+            ("\u{200b}\u{200d}\u{feff}", 0),
+            ("\u{1f600}\u{20000}", 4),
+        ] {
+            assert_eq!(width(text), columns, "{text:?}");
+        }
+        assert!(WIDE.is_sorted_by(|a, b| a.0 <= a.1 && a.1 < b.0));
     }
 
     #[test]

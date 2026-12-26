@@ -135,11 +135,16 @@ fn group<'a>(
     let mut pieces = Vec::new();
     let mut start = 0;
     let mut end = 0;
+    // Trailing whitespace is trimmed before counting, so it cannot push a group over the limit.
+    let mut fits = false;
     for unit in units {
         let next = end + unit.len();
-        if start != end && count(text[start..next].trim()) > limit {
-            pieces.push(&text[start..end]);
-            start = end;
+        if start != end && !(fits && unit.trim().is_empty()) {
+            fits = count(text[start..next].trim()) <= limit;
+            if !fits {
+                pieces.push(&text[start..end]);
+                start = end;
+            }
         }
         end = next;
     }
@@ -410,6 +415,19 @@ mod tests {
             vec!["aaa\n", "bbb\n\n", "cc"]
         );
         assert!(split("aaaaaa", 5, count).is_err());
+    }
+
+    #[test]
+    fn blank_lines_do_not_recount_a_group_that_fits() {
+        let text = format!("a\n{}b", "\n".repeat(100));
+        let calls = std::cell::Cell::new(0);
+        let count = |piece: &str| {
+            calls.set(calls.get() + 1);
+            piece.len()
+        };
+        let pieces = group(&text, paragraphs(&text), 50, &count);
+        assert_eq!(pieces, [&text[..text.len() - 1], "b"]);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

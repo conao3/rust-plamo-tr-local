@@ -435,19 +435,32 @@ fn model_file(
     }
 }
 
+fn print_parameters(
+    source: Option<LanguageCode>,
+    target: Option<LanguageCode>,
+    writing_style: Option<WritingStyle>,
+    model: &ModelArgs,
+) {
+    eprintln!(
+        "parameters: {}",
+        json!({
+            "SourceLanguageCode": source,
+            "TargetLanguageCode": target,
+            "WritingStyle": writing_style,
+            "ModelSize": model.model_size,
+            "ModelFile": model.model_file,
+            "GpuLayers": model.gpu_layers,
+        })
+    );
+}
+
 fn translate_text(args: TranslateTextArgs, debug: bool) -> Result<Value, Failure> {
     if debug {
-        eprintln!(
-            "parameters: {}",
-            serde_json::to_string(&json!({
-                "SourceLanguageCode": args.source_language_code,
-                "TargetLanguageCode": args.target_language_code,
-                "WritingStyle": args.writing_style,
-                "ModelSize": args.model.model_size,
-                "ModelFile": args.model.model_file,
-                "GpuLayers": args.model.gpu_layers,
-            }))
-            .unwrap_or_default()
+        print_parameters(
+            args.source_language_code,
+            args.target_language_code,
+            args.writing_style,
+            &args.model,
         );
     }
     let text = match args.text {
@@ -554,6 +567,14 @@ fn batch_line_output(
 }
 
 fn batch_translate_text(args: BatchTranslateTextArgs, debug: bool) -> Result<(), Failure> {
+    if debug {
+        print_parameters(
+            args.source_language_code,
+            args.target_language_code,
+            args.writing_style,
+            &args.model,
+        );
+    }
     if std::io::stdin().is_terminal() {
         return Err(usage(
             "batch-translate-text reads JSON lines from standard input, which is a terminal",
@@ -757,13 +778,24 @@ mod tests {
 
     #[test]
     fn reads_values_from_files() {
-        let path = std::env::temp_dir().join("plamo-tr-local-parse-value-test.txt");
+        let dir = (0..)
+            .map(|number| {
+                std::env::temp_dir()
+                    .join(format!("plamo-parse-value-{}-{number}", std::process::id()))
+            })
+            .find(|dir| match std::fs::create_dir(dir) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => panic!("create {}: {error}", dir.display()),
+            })
+            .unwrap();
+        let path = dir.join("value.txt");
         std::fs::write(&path, "こんにちは").unwrap();
         assert_eq!(
             parse_value(&format!("file://{}", path.display())),
             Ok("こんにちは".to_owned())
         );
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(parse_value("Hello"), Ok("Hello".to_owned()));
     }
 

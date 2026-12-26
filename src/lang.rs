@@ -194,25 +194,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_pairs_without_japanese_or_english() {
-        assert!(resolve(Some("ko"), Some("fr"), "").is_err());
-    }
-
-    #[test]
-    fn rejects_same_language() {
-        assert!(resolve(Some("en"), Some("en"), "").is_err());
-    }
-
-    #[test]
     fn resolve_errors_are_input_errors() {
-        for error in [
-            resolve(Some("ko"), Some("fr"), "").unwrap_err(),
-            resolve(None, Some("ko"), "123").unwrap_err(),
-            resolve(Some("en"), Some("en"), "").unwrap_err(),
+        for (case, source, target, text) in [
+            ("no Japanese or English side", Some("ko"), "fr", ""),
+            ("undetected source", None, "ko", "123"),
+            ("same language", Some("en"), "en", ""),
         ] {
+            let error = resolve(source, Some(target), text).expect_err(case);
             assert!(
                 error.downcast_ref::<crate::engine::InputError>().is_some(),
-                "expected InputError, got: {error:#}"
+                "{case}: expected InputError, got: {error:#}"
             );
         }
     }

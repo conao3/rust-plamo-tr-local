@@ -303,7 +303,7 @@ mod tests {
         let (result, files, model) = download_with("slow", stall_timeout, move |mut stream| {
             stream.set_nodelay(true).unwrap();
             stream.write_all(&head("200 OK", BODY.len())).unwrap();
-            for chunk in BODY.chunks(BODY.len().div_ceil(10)) {
+            for chunk in BODY.chunks(5) {
                 thread::sleep(stall_timeout / 5);
                 stream.write_all(chunk).unwrap();
             }
