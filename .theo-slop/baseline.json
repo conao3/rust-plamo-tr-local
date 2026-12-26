@@ -1,0 +1,82 @@
+{
+  "base": "809217539f15aef49c000ec043d45e7095420b7f",
+  "environment": "Codex Cloud Debian 13 x86_64, Rust 1.101.0, CMake 3.31.10, CPU default features",
+  "command": "cargo test --locked",
+  "measurement": "Sequential warm runs after build, monotonic wall clock including Cargo and doctests",
+  "test_counts": {
+    "library": 23,
+    "binary": 15,
+    "integration": 7
+  },
+  "runs": [
+    {
+      "wall_ns": 2580495479,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2563731874,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2657430696,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2635587497,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 3173537537,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2649058652,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2822455438,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 3003216421,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2782595982,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    },
+    {
+      "wall_ns": 2725511192,
+      "exit_code": 0,
+      "passed": 45,
+      "failed_tests": []
+    }
+  ],
+  "median_wall_ns": 2691470944.0,
+  "mean_wall_ns": 2759362076.8,
+  "flakes_observed": false,
+  "initial_run": {
+    "wall_seconds": 367.932,
+    "exit_code": 0,
+    "passed": 45,
+    "includes": "Dependency fetch lock wait and native build, excluded from warm statistics"
+  }
+}

@@ -1,0 +1,61 @@
+plamo_tr_local 0.1.0 | 809217539f15aef49c000ec043d45e7095420b7f
+Default CPU build, optional vulkan feature. Result<T> denotes anyhow::Result<T>.
+Only public fields are shown.
+
+pub mod engine
+  pub struct InputError(pub String) [Debug, Display, std::error::Error]
+  pub struct Term { pub source: String, pub target: String }
+  pub struct Options<'a> {
+      pub direction: &'a Direction,
+      pub writing_style: Option<&'a str>,
+      pub context: Option<&'a str>,
+      pub glossary: &'a [Term],
+  }
+  pub fn prompt(text: &str, options: &Options) -> String
+  pub fn validate_input(text: &str, options: &Options) -> Result<()>
+  pub struct Translator { .. }
+    pub fn load(path: &Path, gpu_layers: Option<u32>, logs: bool) -> Result<Self>
+    pub fn translate(&self, text: &str, options: &Options) -> Result<String>
+
+pub mod lang
+  pub struct Language { pub code: &'static str, pub name: &'static str, .. }
+  pub const LANGUAGES: &[Language]
+  pub fn parse_language(value: &str) -> Result<&'static str, String>
+  pub fn detect(text: &str) -> Option<&'static str>
+  pub struct Direction { pub source: Option<&'static str>, pub target: &'static str } [Debug, PartialEq, Eq]
+  pub fn resolve(source: Option<&'static str>, target: Option<&'static str>, text: &str) -> Result<Direction>
+
+pub mod model
+  pub enum ModelSize { Size0_8b, Size2b, Size8b, Size31b } [Clone, Copy, Debug, PartialEq, Eq]
+    pub const ALL: [ModelSize; 4]
+    pub fn as_str(self) -> &'static str
+    pub fn repository(self) -> String
+    pub fn file_name(self) -> String
+    pub fn url(self) -> String
+  pub fn cache_dir() -> Result<PathBuf>
+  pub fn cached_path(size: ModelSize) -> Result<PathBuf>
+  pub fn validate_gguf(path: &Path) -> Result<()>
+  pub fn require_cached(size: ModelSize) -> Result<PathBuf>
+  pub fn ensure(size: ModelSize) -> Result<PathBuf>
+  pub fn download(size: ModelSize, path: &Path) -> Result<()>
+
+plamo-tr-local
+  Global --output json|text|table (default json), --debug
+  Help via help, -h or --help. Root version via -V or --version.
+  text translate-text [--text VALUE] [--context VALUE] [translation options]
+    stdin when --text omitted. VALUE accepts file://PATH.
+    Output TranslatedText, SourceLanguageCode, TargetLanguageCode. Dry run omits TranslatedText.
+  text batch-translate-text [translation options]
+    JSON Lines in and out. Text required, Id, Context and Glossary optional.
+    Glossary entries contain Source and Target. Returns Id with TranslatedText,
+    Error or both language codes in dry run.
+  translation options
+    --source-language-code CODE --target-language-code CODE --writing-style plain|polite
+    --glossary Source=TERM,Target=TERM ... --dry-run
+    --model-size 0.8b|2b|8b|31b (default 2b) --model-file PATH --gpu-layers U32 --offline
+  language list-languages -> Languages [LanguageCode, LanguageName]
+  model list-models -> Models [ModelSize, Url, Path, Downloaded]
+  model download-model [--model-size 0.8b|2b|8b|31b] -> ModelSize, Path
+  Environment PLAMO_TR_LOCAL_CACHE_DIR, PLAMO_TR_LOCAL_MODEL_FILE,
+              PLAMO_TR_LOCAL_GPU_LAYERS, PLAMO_TR_LOCAL_THREADS
+  Exit 0 success, 252 usage, 254 model input, 255 other failure
